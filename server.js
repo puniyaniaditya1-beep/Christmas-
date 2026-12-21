@@ -15,11 +15,14 @@ import { fileURLToPath } from 'node:url';
 const app = express();
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const required = ['APP_URL','JWT_SECRET','SUPABASE_URL','SUPABASE_SERVICE_ROLE_KEY',
-  'FAST2SMS_API_KEY','FAST2SMS_OTP_ID','RAZORPAY_KEY_ID','RAZORPAY_KEY_SECRET'];
+  'SUPABASE_PUBLISHABLE_KEY','RAZORPAY_KEY_ID','RAZORPAY_KEY_SECRET'];
 for (const k of required) if (!process.env[k]) console.warn(`Missing environment variable: ${k}`);
 
 const supabase = process.env.SUPABASE_URL && process.env.SUPABASE_SERVICE_ROLE_KEY
   ? createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SERVICE_ROLE_KEY,
+      { auth: { persistSession: false, autoRefreshToken: false } }) : null;
+const supabaseAuth = process.env.SUPABASE_URL && process.env.SUPABASE_PUBLISHABLE_KEY
+  ? createClient(process.env.SUPABASE_URL, process.env.SUPABASE_PUBLISHABLE_KEY,
       { auth: { persistSession: false, autoRefreshToken: false } }) : null;
 const razorpay = process.env.RAZORPAY_KEY_ID && process.env.RAZORPAY_KEY_SECRET
   ? new Razorpay({ key_id: process.env.RAZORPAY_KEY_ID, key_secret: process.env.RAZORPAY_KEY_SECRET }) : null;
@@ -34,9 +37,9 @@ app.set('trust proxy', 1);
 app.use(helmet({ contentSecurityPolicy: false }));
 app.use(cors({ origin: process.env.APP_URL, credentials: true }));
 app.use(cookieParser());
-app.use(express.json({ limit: '2mb', verify: (req, _res, buf) => { req.rawBody = Buffer.from(buf); } }));
-app.use(express.static(path.join(__dirname, 'public')));
-const limiter = rateLimit({ windowMs: 15*60*1000, limit: 60, standardHeaders: true, legacyHeaders: false });
+app.use(express.json({ limit:'2mb', verify:(req,_res,buf)=>{ req.rawBody=Buffer.from(buf); } }));
+app.use(express.static(path.join(__dirname,'public')));
+const limiter = rateLimit({ windowMs:15*60*1000, limit:60, standardHeaders:true, legacyHeaders:false });
 app.use('/api/', limiter);
 
 function dbReady(res) {
@@ -45,62 +48,68 @@ function dbReady(res) {
 }
 function auth(req,res,next) {
   try {
-    const token = req.cookies.cm_session;
-    if (!token) return res.status(401).json({error:'Please log in with your mobile number.'});
-    req.user = jwt.verify(token, process.env.JWT_SECRET);
+    const token=req.cookies.cm_session;
+    if (!token) return res.status(401).json({error:'Please log in with your email address.'});
+    req.user=jwt.verify(token,process.env.JWT_SECRET);
     next();
   } catch { return res.status(401).json({error:'Session expired. Please log in again.'}); }
 }
 function setSession(res,user) {
-  const token = jwt.sign({ id:user.id, mobile:user.mobile }, process.env.JWT_SECRET, { expiresIn:'7d' });
-  res.cookie('cm_session', token, { httpOnly:true, secure:isProd && process.env.COOKIE_SECURE !== 'false',
-    sameSite:'lax', maxAge:7*24*60*60*1000, path:'/' });
+  const token=jwt.sign({id:user.id,email:user.email},process.env.JWT_SECRET,{expiresIn:'7d'});
+  res.cookie('cm_session',token,{httpOnly:true,secure:isProd && process.env.COOKIE_SECURE!=='false',
+    sameSite:'lax',maxAge:7*24*60*60*1000,path:'/'});
 }
-const mobileSchema = z.string().regex(/^[6-9][0-9]{9}$/);
-const planSchema = z.enum(['basic','magic','premium']);
-const safeText = (max=2000) => z.string().trim().min(1).max(max);
+const emailSchema=z.string().trim().email().max(254).transform(v=>v.toLowerCase());
+const planSchema=z.enum(['basic','magic','premium']);
+const safeText=(max=2000)=>z.string().trim().min(1).max(max);
 
-app.get('/api/health', (_req,res)=>res.json({ok:true, service:'Christmas Magic'}));
+app.get('/api/health',(_req,res)=>res.json({ok:true,service:'Christmas Magic'}));
 
-app.post('/api/auth/send-otp', async (req,res) => {
-  const parsed = mobileSchema.safeParse(String(req.body.mobile || '').replace(/\\D/g,'').slice(-10));
-  if (!parsed.success) return res.status(400).json({error:'Enter a valid 10-digit Indian mobile number.'});
-  if (!process.env.FAST2SMS_API_KEY || !process.env.FAST2SMS_OTP_ID)
-    return res.status(503).json({error:'Fast2SMS is not configured yet.'});
+app.post('/api/auth/send-otp',async(req,res)=>{
+  if (!supabaseAuth) return res.status(503).json({error:'Supabase email authentication is not configured. Add SUPABASE_PUBLISHABLE_KEY.'});
+  const parsed=emailSchema.safeParse(req.body.email);
+  if (!parsed.success) return res.status(400).json({error:'Enter a valid email address.'});
   try {
-    const r = await fetch('https://www.fast2sms.com/dev/otp/send', {
-      method:'POST', headers:{authorization:process.env.FAST2SMS_API_KEY,'Content-Type':'application/json'},
-      body:JSON.stringify({ mobile:parsed.data, otp_id:process.env.FAST2SMS_OTP_ID, otp_length:6, otp_expiry:5 })
+    const {error}=await supabaseAuth.auth.signInWithOtp({
+      email:parsed.data,
+      options:{shouldCreateUser:true}
     });
-    const data = await r.json();
-    if (!r.ok || data.return !== true) return res.status(502).json({error:data.message || 'Could not send OTP.'});
-    res.json({ok:true,message:'OTP sent. It expires in 5 minutes.'});
-  } catch { res.status(502).json({error:'OTP service unavailable. Please try again.'}); }
+    if(error) {
+      console.error('Email OTP send error:',error.message);
+      return res.status(502).json({error:error.message || 'Could not send verification code.'});
+    }
+    res.json({ok:true,message:'Verification code sent to your email. Check your inbox and spam folder.'});
+  } catch(e) {
+    console.error(e);
+    res.status(502).json({error:'Email service unavailable. Please try again.'});
+  }
 });
 
-app.post('/api/auth/verify-otp', async (req,res) => {
-  if (!dbReady(res)) return;
-  const mobile = String(req.body.mobile || '').replace(/\\D/g,'').slice(-10);
-  const otp = String(req.body.otp || '').trim();
-  if (!mobileSchema.safeParse(mobile).success || !/^\\d{4,10}$/.test(otp))
-    return res.status(400).json({error:'Enter a valid mobile number and OTP.'});
+app.post('/api/auth/verify-otp',async(req,res)=>{
+  if(!dbReady(res)) return;
+  if(!supabaseAuth) return res.status(503).json({error:'Supabase email authentication is not configured.'});
+  const parsed=emailSchema.safeParse(req.body.email);
+  const token=String(req.body.otp||'').trim();
+  if(!parsed.success || !/^\d{6,8}$/.test(token))
+    return res.status(400).json({error:'Enter your email address and the verification code.'});
   try {
-    const r = await fetch('https://www.fast2sms.com/dev/otp/verify', {
-      method:'POST', headers:{authorization:process.env.FAST2SMS_API_KEY,'Content-Type':'application/json'},
-      body:JSON.stringify({mobile,otp})
+    const {data:verified,error:verifyError}=await supabaseAuth.auth.verifyOtp({
+      email:parsed.data, token, type:'email'
     });
-    const data = await r.json();
-    if (!r.ok || data.return !== true || !String(data.message||'').toLowerCase().includes('verified'))
-      return res.status(400).json({error:data.message || 'Incorrect or expired OTP.'});
-    let {data:user,error} = await supabase.from('app_users').upsert({mobile},{onConflict:'mobile'}).select('id,mobile').single();
-    if (error) throw error;
+    if(verifyError || !verified?.user) return res.status(400).json({error:verifyError?.message || 'Incorrect or expired verification code.'});
+    const {data:user,error}=await supabase.from('app_users')
+      .upsert({email:parsed.data},{onConflict:'email'}).select('id,email').single();
+    if(error) throw error;
     setSession(res,user);
-    res.json({ok:true,user:{mobile:user.mobile}});
-  } catch (e) { console.error(e); res.status(500).json({error:'Could not complete login.'}); }
+    res.json({ok:true,user:{email:user.email}});
+  } catch(e) {
+    console.error(e);
+    res.status(500).json({error:'Could not complete email login.'});
+  }
 });
 
 app.post('/api/auth/logout',(req,res)=>{res.clearCookie('cm_session',{path:'/'});res.json({ok:true});});
-app.get('/api/me',auth,(req,res)=>res.json({user:{mobile:req.user.mobile}}));
+app.get('/api/me',auth,(req,res)=>res.json({user:{email:req.user.email}}));
 
 app.get('/api/plans/status',auth,async(req,res)=>{
   if(!dbReady(res)) return;
@@ -133,8 +142,8 @@ app.post('/api/payments/verify',auth,async(req,res)=>{
   const {razorpay_order_id,razorpay_payment_id,razorpay_signature}=req.body||{};
   if(!razorpay_order_id||!razorpay_payment_id||!razorpay_signature) return res.status(400).json({error:'Missing payment details.'});
   const expected=crypto.createHmac('sha256',process.env.RAZORPAY_KEY_SECRET).update(`${razorpay_order_id}|${razorpay_payment_id}`).digest('hex');
-  const a=Buffer.from(expected), b=Buffer.from(String(razorpay_signature));
-  if(a.length!==b.length || !crypto.timingSafeEqual(a,b)) return res.status(400).json({error:'Payment signature verification failed.'});
+  const a=Buffer.from(expected),b=Buffer.from(String(razorpay_signature));
+  if(a.length!==b.length||!crypto.timingSafeEqual(a,b)) return res.status(400).json({error:'Payment signature verification failed.'});
   const {data:payment,error}=await supabase.from('payments').select('*').eq('razorpay_order_id',razorpay_order_id).eq('user_id',req.user.id).single();
   if(error||!payment) return res.status(404).json({error:'Payment order not found.'});
   const {error:updateError}=await supabase.from('payments').update({status:'paid',razorpay_payment_id,paid_at:new Date().toISOString()}).eq('id',payment.id);
@@ -142,13 +151,14 @@ app.post('/api/payments/verify',auth,async(req,res)=>{
   res.json({ok:true,plan:payment.plan});
 });
 
-app.post('/api/payments/webhook',express.raw({type:'application/json'}),async(req,res)=>{
-  if(!supabase || !process.env.RAZORPAY_WEBHOOK_SECRET) return res.status(503).end();
+// Razorpay webhook: express.json above preserves the exact raw request bytes in req.rawBody.
+app.post('/api/payments/webhook',async(req,res)=>{
+  if(!supabase||!process.env.RAZORPAY_WEBHOOK_SECRET) return res.status(503).end();
   const signature=req.headers['x-razorpay-signature'];
-  const expected=crypto.createHmac('sha256',process.env.RAZORPAY_WEBHOOK_SECRET).update(req.rawBody || Buffer.from('')).digest('hex');
-  if(!signature || signature!==expected) return res.status(400).send('Invalid signature');
+  const expected=crypto.createHmac('sha256',process.env.RAZORPAY_WEBHOOK_SECRET).update(req.rawBody||Buffer.from('')).digest('hex');
+  if(!signature||signature!==expected) return res.status(400).send('Invalid signature');
   try {
-    const event=JSON.parse(req.body.toString());
+    const event=req.body;
     if(event.event==='payment.captured') {
       const p=event.payload?.payment?.entity;
       if(p?.order_id) await supabase.from('payments').update({status:'paid',razorpay_payment_id:p.id,paid_at:new Date().toISOString()}).eq('razorpay_order_id',p.order_id);
@@ -158,8 +168,8 @@ app.post('/api/payments/webhook',express.raw({type:'application/json'}),async(re
 });
 
 const giftSchema=z.object({
-  plan:planSchema, recipientName:safeText(80), senderName:safeText(80), relationship:safeText(80),
-  message:safeText(2000), theme:z.string().max(40).default('classic'),
+  plan:planSchema,recipientName:safeText(80),senderName:safeText(80),relationship:safeText(80),
+  message:safeText(2000),theme:z.string().max(40).default('classic'),
   musicUrl:z.string().url().optional().or(z.literal('')),
   photoUrls:z.array(z.string().url()).max(10).default([]),
   voiceUrl:z.string().url().optional().or(z.literal('')),
@@ -177,18 +187,16 @@ app.post('/api/gifts',auth,async(req,res)=>{
   if(!dbReady(res)) return;
   const parsed=giftSchema.safeParse(req.body);
   if(!parsed.success) return res.status(400).json({error:'Please check the gift details and limits.'});
-  const v=parsed.data, plan=PLANS[v.plan];
+  const v=parsed.data,plan=PLANS[v.plan];
   if(v.photoUrls.length>plan.photos) return res.status(400).json({error:`This plan allows up to ${plan.photos} photos.`});
-  if(v.plan==='basic' && (v.videoUrl||v.voiceUrl||v.giftItems.length)) return res.status(400).json({error:'Upgrade to use voice, video or interactive gifts.'});
-  if(v.plan==='magic' && v.videoUrl && plan.videoSeconds<1) return res.status(400).json({error:'Video not available on this plan.'});
-  if(v.plan!=='premium' && (v.password||v.scheduledAt||v.quiz.length||v.stagedReveal.length))
+  if(v.plan==='basic'&&(v.videoUrl||v.voiceUrl||v.giftItems.length)) return res.status(400).json({error:'Upgrade to use voice, video or interactive gifts.'});
+  if(v.plan!=='premium'&&(v.password||v.scheduledAt||v.quiz.length||v.stagedReveal.length))
     return res.status(400).json({error:'Password, scheduling, quiz and staged reveals require Premium.'});
   try {
-    // A trial is consumed only after gift creation succeeds; unique(user_id,plan) prevents reuse.
     const {data:trial}=v.plan==='basic'
       ? await supabase.from('trials').select('id').eq('user_id',req.user.id).eq('plan','basic').maybeSingle()
       : {data:null};
-    const basicTrialAvailable = v.plan==='basic' && !trial;
+    const basicTrialAvailable=v.plan==='basic'&&!trial;
     if(!basicTrialAvailable) {
       const {data:paid}=await supabase.from('payments').select('id').eq('user_id',req.user.id).eq('plan',v.plan).eq('status','paid').limit(1);
       if(!paid?.length) return res.status(402).json({error:v.plan==='basic'?'Your Basic free trial has already been used. Please complete payment.':'Payment is required for this plan. Please complete payment.'});
@@ -204,7 +212,7 @@ app.post('/api/gifts',auth,async(req,res)=>{
     if(error) throw error;
     if(basicTrialAvailable) {
       const {error:trialError}=await supabase.from('trials').insert({user_id:req.user.id,plan:'basic'});
-      if(trialError) { await supabase.from('gifts').delete().eq('id',gift.id); throw trialError; }
+      if(trialError){await supabase.from('gifts').delete().eq('id',gift.id);throw trialError;}
     } else {
       const {data:entitlement}=await supabase.from('payments').select('id').eq('user_id',req.user.id).eq('plan',v.plan).eq('status','paid').order('paid_at',{ascending:true}).limit(1).single();
       if(entitlement) await supabase.from('payments').update({status:'redeemed'}).eq('id',entitlement.id);
@@ -217,7 +225,7 @@ app.get('/api/gifts/:slug',async(req,res)=>{
   if(!dbReady(res)) return;
   const {data:g,error}=await supabase.from('gifts').select('id,plan,slug,recipient_name,sender_name,relationship,message,theme,music_url,photo_urls,voice_url,video_url,closing_message,gift_items,memory_game,scheduled_at,quiz,staged_reveal,password_hash,created_at').eq('slug',req.params.slug).single();
   if(error||!g) return res.status(404).json({error:'This Christmas gift was not found.'});
-  if(g.scheduled_at && new Date(g.scheduled_at)>new Date()) return res.status(403).json({scheduled:true,availableAt:g.scheduled_at});
+  if(g.scheduled_at&&new Date(g.scheduled_at)>new Date()) return res.status(403).json({scheduled:true,availableAt:g.scheduled_at});
   const {password_hash,...safe}=g;
   if(password_hash) return res.json({passwordProtected:true});
   res.json({...safe,passwordProtected:false});
@@ -226,9 +234,9 @@ app.post('/api/gifts/:slug/unlock',async(req,res)=>{
   if(!dbReady(res)) return;
   const {data:g}=await supabase.from('gifts').select('*').eq('slug',req.params.slug).single();
   if(!g) return res.status(404).json({error:'Gift not found.'});
-  if(g.scheduled_at && new Date(g.scheduled_at)>new Date()) return res.status(403).json({error:'This gift is not available yet.'});
+  if(g.scheduled_at&&new Date(g.scheduled_at)>new Date()) return res.status(403).json({error:'This gift is not available yet.'});
   const supplied=crypto.createHash('sha256').update(String(req.body.password||'')).digest('hex');
-  if(!g.password_hash || !crypto.timingSafeEqual(Buffer.from(g.password_hash),Buffer.from(supplied))) return res.status(403).json({error:'Incorrect password.'});
+  if(!g.password_hash||!crypto.timingSafeEqual(Buffer.from(g.password_hash),Buffer.from(supplied))) return res.status(403).json({error:'Incorrect password.'});
   const {password_hash,...safe}=g;
   res.json({ok:true,gift:safe});
 });
@@ -250,7 +258,6 @@ app.post('/api/gifts/:slug/replies',async(req,res)=>{
   await supabase.from('gift_replies').insert({gift_id:g.id,sender_name:String(req.body.senderName||'Guest').slice(0,60),reply});
   res.json({ok:true});
 });
-
 app.get('/gift/:slug',(_req,res)=>res.sendFile(path.join(__dirname,'public','gift.html')));
 app.get('*',(_req,res)=>res.sendFile(path.join(__dirname,'public','index.html')));
 const port=process.env.PORT||3000;
